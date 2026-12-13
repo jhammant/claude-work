@@ -28,7 +28,10 @@ claude-swarm accounts --probe    # fresh reading (one tiny Haiku turn per accoun
 ```
 
 Probe when the reading is over an hour old. If no account has room, say so and keep the
-work here, or offer to wait.
+work here, or offer to wait. When `quotamax` is installed, `accounts` also shows the shared
+weekly pacing posture for each account and its Fable pool. Before a big fan-out, prefer pools
+with room to spend (`spend`, or `burn` near reset) over pools already ahead (`hold`); pacing
+notes are advisory, and `max_pct` remains the hard stop.
 
 ## 1. Model and number of agents
 
@@ -44,7 +47,8 @@ work here, or offer to wait.
 | Thinking effort | `--effort low\|medium\|high\|xhigh\|max` | the CLI default |
 
 The config is `~/.config/claude-swarm/accounts.json`. Per-account values beat the top-level
-defaults. Pick by the task, not by habit.
+defaults. A heavy user can raise them for their own account, for example
+`claude-swarm account work --max-agents 16 --max-pct 99`. Pick by the task, not by habit.
 
 **Fable is not the default (Jon, 24 Nov 2026: "don't use fable for everything here").** In the
 first day of that week, 14 Fable runs used 49% of the work account's Fable allowance, several
@@ -123,9 +127,10 @@ running and the last ten tasks.
    At most two fix passes; then stop and report the failures.
 4. Green tests are necessary, not sufficient: check the real deliverable against the intent
    (words people see, defaults, privacy).
-5. Record the outcome so the router learns:
-   `route outcome --shape <shape> --tier <tier> --arm claude-work --fix-passes <N>`
-   (or `--abandoned` if you had to rewrite it).
+5. Record the outcome so the router learns, using the arm for the model that actually ran:
+   `route outcome --shape <shape> --tier <tier> --arm <arm> --fix-passes <N>`
+   The arm is `claude-work` for Opus, `claude-work-fable` for Fable or `claude-work-sonnet`
+   for Sonnet (including the model used after a fallback). Add `--abandoned` if you had to rewrite it.
 
 ## 6. Report: never commit or merge on your own
 

@@ -8,6 +8,7 @@ open session stay on your account. Accounts and models live in one JSON file;
 adding an account is `claude-swarm add NAME` plus a sign-in.
 
   claude-swarm accounts [--probe]          accounts, quota, running agents, models
+  claude-swarm account NAME [--max-agents N] [--max-pct P]
   claude-swarm add NAME [--keychain ITEM] [--max-agents N] [--max-pct P] [--models a,b]
   claude-swarm remove NAME
   claude-swarm model ALIAS MODEL_ID        point an alias (fable, opus, sonnet) at a new model
@@ -28,6 +29,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -40,6 +42,7 @@ CONFIG = Path(os.environ.get("CLAUDE_SWARM_CONFIG", HOME / ".config" / "claude-s
 STATE = Path(os.environ.get("CLAUDE_SWARM_STATE", HOME / ".local" / "state" / "claude-swarm"))
 # quotamax already probes the claude-work account in the background; reuse its reading.
 QUOTAMAX_CACHE = HOME / ".local" / "state" / "quotamax" / "claude-work-ratelimit.json"
+PACE_CACHE_AGE = 300
 CLAUDE_WORK_ITEM = "claude-work-oauth"
 
 SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -50,7 +53,7 @@ EMPTY_MCP = '{"mcpServers":{}}'
 DEFAULTS = {
     # Aliases keep briefs stable when a new model ships: change the id here only.
     "models": {"fable": "claude-fable-5-2", "opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5"},
-    "default_model": "fable",
+    "default_model": "opus",
     # When the default model's own cap is reached, the task continues on this one.
     "fallback_model": "opus",
     "max_agents": 3,
@@ -67,6 +70,7 @@ PROBE_ARGS = ["-p", "ok", "--model", "claude-haiku-4-5", "--system-prompt", "Rep
 
 print_lock = threading.Lock()
 state_lock = threading.Lock()
+pace_lock = threading.Lock()
 
 
 class SwarmError(Exception):
@@ -202,6 +206,72 @@ def read_quota(acct: dict) -> dict | None:
         "resets_at": week.get("resetsAt") or info.get("resetsAt"),
         "age_s": max(0, int(time.time() - at / 1000)),
     }
+
+
+def pace_pool(acct: dict) -> str:
+    return f"claude-{acct['name']}"
+
+
+def read_pace() -> dict:
+    """The current quotamax pools, cached locally for five minutes."""
+    command = shutil.which("quotamax")
+    if not command:
+        return {}
+    with pace_lock:
+        path = STATE / "pace.json"
+        try:
+            cached = json.loads(path.read_text())
+            pools = cached["pools"]
+            valid = isinstance(pools, dict) and all(isinstance(k, str) and isinstance(v, dict)
+                                                    for k, v in pools.items())
+            if valid and 0 <= time.time() - float(cached["at"]) < PACE_CACHE_AGE:
+                return pools
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        try:
+            out = subprocess.run([command, "pace", "--json"], stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=10)
+            if out.returncode != 0:
+                return {}
+            data = json.loads(out.stdout)
+            if not isinstance(data, list):
+                return {}
+            pools = {row["pool"]: row for row in data
+                     if isinstance(row, dict) and isinstance(row.get("pool"), str)}
+        except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
+            return {}
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"at": int(time.time()), "pools": pools}))
+        except OSError:
+            pass
+        return pools
+
+
+def pace_number(value, signed: bool = False) -> str:
+    try:
+        return f"{float(value):{'+' if signed else ''}g}"
+    except (TypeError, ValueError):
+        return "?"
+
+
+def pace_summary(reading: dict) -> str:
+    posture = reading.get("posture") or "?"
+    return (f"{posture} ({pace_number(reading.get('usedPct'))}% used vs "
+            f"{pace_number(reading.get('expectedPct'))}% expected, "
+            f"{pace_number(reading.get('deltaPts'), signed=True)} pts)")
+
+
+def pace_notes(acct: dict, alias: str) -> None:
+    pools = read_pace()
+    pool = pace_pool(acct)
+    fable = pools.get(pool + ":Fable")
+    if alias == "fable" and fable and fable.get("posture") == "hold":
+        say(f"Fable is {pace_number(fable.get('deltaPts'))} pts ahead of its weekly curve; running as asked")
+    current = pools.get(pool)
+    if current and current.get("posture") == "hold":
+        say(f"pace: {pool} is {pace_number(current.get('deltaPts'))} pts ahead of its weekly curve; "
+            "consider other pools for non-urgent work")
 
 
 ACCOUNT_WINDOWS = ("five_hour", "seven_day")
@@ -526,6 +596,7 @@ def run_task(cfg: dict, *, slug: str, directory: str, prompt: Path, model: str |
             raise SwarmError("no account has room for " + alias + ": " + "; ".join(reasons), 6)
         time.sleep(float(os.environ.get("CLAUDE_SWARM_WAIT_INTERVAL", "5")))
 
+    pace_notes(acct, alias)
     stem = next_stem(slug, fix=bool(resume) or retried)
     log, txt, meta_path = Path(f"{stem}.jsonl"), Path(f"{stem}.txt"), Path(f"{stem}.meta.json")
     try:
@@ -607,6 +678,7 @@ def cmd_accounts(cfg: dict, args) -> int:
     running = {}
     for job in live_jobs():
         running[job["account"]] = running.get(job["account"], 0) + 1
+    pools = read_pace()
     print(f"claude-swarm accounts ({CONFIG}{'' if CONFIG.exists() else ', defaults'})")
     print("  models: " + ", ".join(f"{a} = {m}" for a, m in cfg["models"].items())
           + f"; default {cfg['default_model']}, fallback {cfg.get('fallback_model') or 'none'}")
@@ -625,6 +697,27 @@ def cmd_accounts(cfg: dict, args) -> int:
         print(f"    agents {running.get(acct['name'], 0)}/{acct['max_agents']} · models {', '.join(acct['models'])}"
               f" · token {'ok' if token else 'missing'} · keychain {acct['keychain']}"
               + (f" · limit hit: {', '.join(cool)}" if cool else ""))
+        pool = pace_pool(acct)
+        summaries = []
+        if pool in pools:
+            summaries.append(pace_summary(pools[pool]))
+        if pool + ":Fable" in pools:
+            summaries.append("Fable " + pace_summary(pools[pool + ":Fable"]))
+        if summaries:
+            print("    pace " + " · ".join(summaries))
+    return 0
+
+
+def cmd_account(cfg: dict, args) -> int:
+    acct = account(cfg, args.name)
+    if args.max_agents is None and args.max_pct is None:
+        raise SwarmError("account needs --max-agents or --max-pct")
+    if args.max_agents is not None:
+        acct["max_agents"] = args.max_agents
+    if args.max_pct is not None:
+        acct["max_pct"] = args.max_pct
+    save_config(cfg)
+    print(f"{acct['name']}: max_agents {acct['max_agents']}, max_pct {acct['max_pct']}")
     return 0
 
 
@@ -754,6 +847,10 @@ def parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
     a = sub.add_parser("accounts", help="accounts, quota, running agents, models")
     a.add_argument("--probe", action="store_true", help="take a fresh quota reading (one tiny Haiku turn each)")
+    a = sub.add_parser("account", help="change an account's agent count or weekly cap")
+    a.add_argument("name")
+    a.add_argument("--max-agents", type=int)
+    a.add_argument("--max-pct", type=int, help="stop sending work at this weekly %%")
     a = sub.add_parser("add", help="add an account to the swarm")
     a.add_argument("name")
     a.add_argument("--keychain", help="Keychain item for its token (default claude-swarm-NAME)")
@@ -792,8 +889,9 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-COMMANDS = {"accounts": cmd_accounts, "add": cmd_add, "remove": cmd_remove, "model": cmd_model,
-            "pick": cmd_pick, "run": cmd_run, "fan": cmd_fan, "resume": cmd_resume, "status": cmd_status}
+COMMANDS = {"accounts": cmd_accounts, "account": cmd_account, "add": cmd_add, "remove": cmd_remove,
+            "model": cmd_model, "pick": cmd_pick, "run": cmd_run, "fan": cmd_fan, "resume": cmd_resume,
+            "status": cmd_status}
 
 
 def main(argv: list[str] | None = None) -> int:

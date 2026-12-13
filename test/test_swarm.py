@@ -16,6 +16,7 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 loader = importlib.machinery.SourceFileLoader("claude_swarm", str(ROOT / "bin" / "claude-swarm"))
@@ -80,7 +81,7 @@ class SwarmTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(subprocess.run, ["rm", "-r", "-f", str(self.tmp)])
         self.saved = {name: getattr(cs, name) for name in
-                      ("CONFIG", "STATE", "QUOTAMAX_CACHE", "read_token", "has_token")}
+                      ("CONFIG", "STATE", "QUOTAMAX_CACHE", "read_token", "has_token", "read_pace")}
         self.addCleanup(lambda: [setattr(cs, k, v) for k, v in self.saved.items()])
         cs.CONFIG = self.tmp / "accounts.json"
         cs.STATE = self.tmp / "state"
@@ -88,6 +89,8 @@ class SwarmTest(unittest.TestCase):
         self.tokens = {"claude-work-oauth": "tok-work", "claude-swarm-two": "tok-two"}
         cs.read_token = lambda item: self.tokens.get(item)
         cs.has_token = lambda item: item in self.tokens
+        self.read_pace = cs.read_pace
+        cs.read_pace = lambda: {}
         fake = self.tmp / "claude"
         fake.write_text(FAKE_CLAUDE)
         fake.chmod(0o755)
@@ -128,17 +131,101 @@ class SwarmTest(unittest.TestCase):
             code = fn(*args, **kwargs)
         return code, out.getvalue()
 
+    # -- pacing --------------------------------------------------------------
+
+    def test_pace_reads_and_caches_quotamax_for_five_minutes(self):
+        # Arrange
+        rows = [{"pool": "claude-work", "usedPct": 40, "expectedPct": 50,
+                 "deltaPts": -10, "posture": "spend"}]
+        result = subprocess.CompletedProcess(["quotamax"], 0, stdout=json.dumps(rows), stderr="")
+        # Act
+        with mock.patch.object(cs.shutil, "which", return_value="/fake/quotamax"), \
+                mock.patch.object(cs.subprocess, "run", return_value=result) as run:
+            first = self.read_pace()
+            second = self.read_pace()
+        # Assert
+        self.assertEqual(first, {"claude-work": rows[0]})
+        self.assertEqual(second, first)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0], ["/fake/quotamax", "pace", "--json"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 10)
+        self.assertTrue((cs.STATE / "pace.json").is_file())
+
+    def test_pace_is_empty_when_quotamax_is_absent(self):
+        # Arrange / Act
+        with mock.patch.object(cs.shutil, "which", return_value=None), \
+                mock.patch.object(cs.subprocess, "run") as run:
+            pools = self.read_pace()
+        # Assert
+        self.assertEqual(pools, {})
+        run.assert_not_called()
+
+    def test_pace_is_empty_when_quotamax_is_slow(self):
+        # Arrange / Act
+        with mock.patch.object(cs.shutil, "which", return_value="/fake/quotamax"), \
+                mock.patch.object(cs.subprocess, "run",
+                                  side_effect=subprocess.TimeoutExpired("quotamax", 10)):
+            pools = self.read_pace()
+        # Assert
+        self.assertEqual(pools, {})
+        self.assertFalse((cs.STATE / "pace.json").exists())
+
+    def test_pace_is_empty_when_quotamax_is_malformed(self):
+        # Arrange
+        result = subprocess.CompletedProcess(["quotamax"], 0, stdout="not JSON", stderr="")
+        # Act
+        with mock.patch.object(cs.shutil, "which", return_value="/fake/quotamax"), \
+                mock.patch.object(cs.subprocess, "run", return_value=result):
+            pools = self.read_pace()
+        # Assert
+        self.assertEqual(pools, {})
+        self.assertFalse((cs.STATE / "pace.json").exists())
+
+    def test_hold_postures_are_advisory_and_fable_still_runs(self):
+        # Arrange
+        cfg = cs.load_config()
+        pools = {
+            "claude-work": {"posture": "hold", "deltaPts": 11},
+            "claude-work:Fable": {"posture": "hold", "deltaPts": 12},
+        }
+        # Act
+        with mock.patch.object(cs, "read_pace", return_value=pools):
+            code, out = self.quiet(cs.run_task, cfg, slug="paced", directory=str(self.work),
+                                   prompt=self.prompt, model="fable")
+        # Assert
+        self.assertEqual(code, 0)
+        self.assertEqual(self.records()[0]["model"], "claude-fable-5-2")
+        self.assertIn("Fable is 12 pts ahead of its weekly curve; running as asked", out)
+        self.assertIn("pace: claude-work is 11 pts ahead of its weekly curve; "
+                      "consider other pools for non-urgent work", out)
+
+    def test_accounts_show_account_and_fable_postures(self):
+        # Arrange
+        cs.load_config()
+        pools = {
+            "claude-work": {"posture": "hold", "usedPct": 72, "expectedPct": 60, "deltaPts": 12},
+            "claude-work:Fable": {"posture": "spend", "usedPct": 45, "expectedPct": 60, "deltaPts": -15},
+        }
+        # Act
+        with mock.patch.object(cs, "read_pace", return_value=pools):
+            code, out = self.quiet(cs.main, ["accounts"])
+        # Assert
+        self.assertEqual(code, 0)
+        self.assertIn("pace hold (72% used vs 60% expected, +12 pts)", out)
+        self.assertIn("Fable spend (45% used vs 60% expected, -15 pts)", out)
+
     # -- models --------------------------------------------------------------
 
-    def test_alias_resolves_and_full_id_passes_through(self):
+    def test_default_model_is_opus_and_full_id_passes_through(self):
         # Arrange
         cfg = cs.load_config()
         # Act
-        fable = cs.resolve_model(cfg, None)
+        default = cs.resolve_model(cfg, None)
         full = cs.resolve_model(cfg, "claude-opus-5-5")
         new = cs.resolve_model(cfg, "claude-fable-9-9")
         # Assert
-        self.assertEqual(fable, ("fable", "claude-fable-5-2"))
+        self.assertEqual(default, ("opus", "claude-opus-5-5"))
+        self.assertEqual((cfg["max_agents"], cfg["max_pct"]), (3, 85))
         self.assertEqual(full, ("opus", "claude-opus-5-5"))
         self.assertEqual(new, ("claude-fable-9-9", "claude-fable-9-9"))
 
@@ -216,7 +303,7 @@ class SwarmTest(unittest.TestCase):
         self.assertEqual(rec["prompt"], "Write hello.py\n")
         self.assertEqual(rec["token"], "tok-work")
         self.assertNotIn("tok-work", " ".join(rec["argv"]))
-        self.assertEqual(rec["model"], "claude-fable-5-2")
+        self.assertEqual(rec["model"], "claude-opus-5-5")
         self.assertEqual(rec["argv"][rec["argv"].index("--effort") + 1], "high")
         self.assertEqual(Path(rec["cwd"]).resolve(), self.work.resolve())
         self.assertIn("exited 0", out)
@@ -225,7 +312,7 @@ class SwarmTest(unittest.TestCase):
         cfg = cs.load_config()
         self.quiet(cs.run_task, cfg, slug="hello", directory=str(self.work), prompt=self.prompt)
         runs = cs.STATE / "runs"
-        self.assertEqual((runs / "hello.txt").read_text(), "done on claude-fable-5-2")
+        self.assertEqual((runs / "hello.txt").read_text(), "done on claude-opus-5-5")
         meta = json.loads((runs / "hello.meta.json").read_text())
         self.assertEqual((meta["account"], meta["session"], meta["code"]), ("work", "sess-1", 0))
         self.assertEqual(cs.read_quota(cfg["accounts"][0])["week"], 42)
@@ -248,7 +335,8 @@ class SwarmTest(unittest.TestCase):
         cfg = cs.load_config()
         os.environ["FAKE_MODE"] = "fable-limit"
         # Act
-        code, out = self.quiet(cs.run_task, cfg, slug="big", directory=str(self.work), prompt=self.prompt)
+        code, out = self.quiet(cs.run_task, cfg, slug="big", directory=str(self.work), prompt=self.prompt,
+                               model="fable")
         # Assert
         self.assertEqual(code, 0)
         first, second = self.records()
@@ -325,12 +413,13 @@ class SwarmTest(unittest.TestCase):
     def test_claude_codes_own_model_cap_message_counts_as_a_limit(self):
         self.assertTrue(cs.LIMIT_RE.search("You've hit your Fable limit · resets Nov 23 at 3pm (Europe/London)."))
 
-    def test_a_cooled_default_model_runs_on_the_fallback(self):
+    def test_a_cooled_model_runs_on_the_fallback(self):
         # Arrange
         cfg = cs.load_config()
         cs.set_cooling("work", "fable", time.time() + 3600)
         # Act
-        code, out = self.quiet(cs.run_task, cfg, slug="cooled", directory=str(self.work), prompt=self.prompt)
+        code, out = self.quiet(cs.run_task, cfg, slug="cooled", directory=str(self.work), prompt=self.prompt,
+                               model="fable")
         # Assert
         self.assertEqual(code, 0)
         self.assertEqual(self.records()[0]["model"], "claude-opus-5-5")
@@ -387,6 +476,19 @@ class SwarmTest(unittest.TestCase):
         self.assertEqual(cwd.name, "repo--cs-wt")
         branch = subprocess.run(["git", "-C", str(cwd), "branch", "--show-current"], capture_output=True, text=True)
         self.assertEqual(branch.stdout.strip(), "cs/wt")
+
+    def test_account_command_raises_only_that_accounts_limits(self):
+        # Arrange
+        cs.load_config()
+        # Act
+        code, out = self.quiet(cs.main, ["account", "work", "--max-agents", "16", "--max-pct", "99"])
+        cfg = cs.load_config()
+        # Assert
+        self.assertEqual(code, 0)
+        self.assertEqual(cfg["accounts"][0]["max_agents"], 16)
+        self.assertEqual(cfg["accounts"][0]["max_pct"], 99)
+        self.assertEqual((cs.DEFAULTS["max_agents"], cs.DEFAULTS["max_pct"]), (3, 85))
+        self.assertIn("work: max_agents 16, max_pct 99", out)
 
     def test_add_registers_an_account_and_prints_its_sign_in(self):
         code, out = self.quiet(cs.main, ["add", "client-x", "--max-agents", "2", "--models", "fable,opus"])
